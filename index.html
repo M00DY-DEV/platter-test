@@ -26,7 +26,7 @@ label{color:var(--dim);font-size:14px}
 </head>
 <body>
 <main>
-<h1>Platter Test, version 2</h1>
+<h1>Platter Test, version 3</h1>
 <p id="status" role="status">Plug in your controller, then tap Connect. No gear handy? Drag the platter with your finger.</p>
 <canvas id="platter" width="640" height="640" aria-label="Platter position"></canvas>
 <label>Crossfader</label>
@@ -59,6 +59,7 @@ function parse(d) {
 }
 // Rotation arrives as steps around the middle value, as signed steps, or as an absolute position that wraps.
 function step(mode, value, prev, max) {
+  if (mode === 'tick') return value >= max / 2 ? 1 : -1; // DDJ-REV7: 127 per step forward, 0 per step back
   if (mode === 'center') return value - max / 2;
   if (mode === 'signed') return value >= max / 2 ? value - max : value;
   if (prev === undefined) return 0;
@@ -79,12 +80,17 @@ function guessMode({ values, max }) {
   const spread = values.reduce((a, v) => a + Math.abs(v - mid), 0) / values.length;
   return spread < max / 4 ? 'center' : 'signed';
 }
+// One message per step, where the value only says which way: all top value one way, all zero the other.
+function isTick(a, b) {
+  const share = (s, v) => s.values.filter(x => x === v).length / s.values.length, top = a.max - 1;
+  return (share(a, top) > .9 && share(b, 0) > .9) || (share(a, 0) > .9 && share(b, top) > .9);
+}
 const count = (set, k) => set[k] ? set[k].values.length : 0;
 function learnTurns(fwd, back) {
   const turn = 2 * Math.PI, keys = [...new Set([...Object.keys(fwd), ...Object.keys(back)])];
   // Best case: one control that counts up one way and down the other.
   const both = keys.filter(k => count(fwd, k) >= 8 && count(back, k) >= 8).map(key => {
-    const a = guessMode(fwd[key]), mode = a === guessMode(back[key]) ? a : 'abs';
+    const a = guessMode(fwd[key]), mode = isTick(fwd[key], back[key]) ? 'tick' : a === guessMode(back[key]) ? a : 'abs';
     const f = total(mode, fwd[key]), b = total(mode, back[key]);
     return { key, mode, f, b, error: Math.abs(f + b) / Math.max(Math.abs(f), Math.abs(b), 1) };
   }).filter(c => c.f * c.b < 0 && c.error < .4).sort((x, y) => count(fwd, y.key) - count(fwd, x.key));
