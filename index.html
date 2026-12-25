@@ -26,7 +26,7 @@ label{color:var(--dim);font-size:14px}
 </head>
 <body>
 <main>
-<h1>Platter Test, version 8</h1>
+<h1>Platter Test, version 9</h1>
 <p id="status" role="status">Plug in your controller, then tap Connect. No gear handy? Drag the platter with your finger.</p>
 <canvas id="platter" width="640" height="640" aria-label="Platter position"></canvas>
 <p id="detail" style="text-align:center;margin:0 0 12px;color:var(--dim);font-size:14px"></p>
@@ -34,6 +34,9 @@ label{color:var(--dim);font-size:14px}
 <div class="track"><div id="knob"></div></div>
 <label>Platter movement, last 4 seconds</label>
 <canvas id="trace" width="1000" height="280"></canvas>
+<label>Crossfader cuts, last 4 seconds (filled means sound gets through)</label>
+<canvas id="cuts" width="1000" height="110"></canvas>
+<p id="burst" style="margin:0 0 12px;font-size:15px">Fader: not moved yet.</p>
 <div class="row"><button id="connect" class="main">Connect</button><button id="sound" class="main" aria-pressed="false">Turn sound on</button></div>
 <div class="row" id="motorRow"><button id="learnM" disabled>Learn motor speed</button><button id="motor" aria-pressed="false" disabled>Motor mode: off</button></div>
 <div class="row"><button id="cue">Set sound start here</button><button id="flip" aria-pressed="false">Reverse crossfader</button></div>
@@ -141,7 +144,7 @@ function onMessage(e) {
   if (learning === 'motor') { span[0] ??= e.timeStamp; span[1] = e.timeStamp; }
   if (rev7 && d[1] === 34 && (d[0] === 176 || d[0] === 177)) {
     // Follow the learned deck, or else whichever platter moves first.
-    deck ||= map.platter ? parseInt(map.platter[0].key) : d[0];
+    if (!deck) { deck = map.platter ? parseInt(map.platter[0].key) : d[0]; sendFader(); }
     if (d[0] === deck) { angle += rev7Move(d[2], e.timeStamp ?? performance.now()); sendAngle(); }
     return;
   }
@@ -153,7 +156,7 @@ function onMessage(e) {
   }
   if (map.fader && m.key === map.fader.key)
     fader = Math.min(1, Math.max(0, (m.value - map.fader.lo) / (map.fader.hi - map.fader.lo)));
-  if (map.fader && m.key === map.fader.key) sendFader();
+  if (map.fader && m.key === map.fader.key) faderMoved(e.timeStamp ?? performance.now());
 }
 function attach() {
   const names = []; rev7 = false;
@@ -263,10 +266,15 @@ function makeSample(rate) { // a synthesized "ahh": buzzing voice through three 
 const workletCode = `
 class Scratch extends AudioWorkletProcessor {
   constructor(o) {
-    super(); this.buf = o.processorOptions.sample; this.target = this.a = this.b = 0; this.open = this.gain = 1; this.loud = 0; this.when = 0; this.gap = .008;
+    super(); this.buf = o.processorOptions.sample; this.target = this.a = this.b = 0; this.open = this.gain = 1; this.loud = 0; this.when = 0; this.gap = .008; this.queue = []; this.lastTs = 0; this.lastAt = 0;
     this.port.onmessage = ({ data }) => {
       if (data.sample) this.buf = data.sample;
-      if (data.open !== undefined) this.open = data.open;
+      if (data.open !== undefined) {
+        // Messages that arrive in one clump are played back with their original spacing, at most 25 ms late.
+        const now = currentTime, gap = data.ts === undefined ? 0 : Math.max(0, (data.ts - this.lastTs) / 1000);
+        const at = Math.min(now + .025, Math.max(now, this.lastAt + gap));
+        this.queue.push([at, data.open]); this.lastAt = at; if (data.ts !== undefined) this.lastTs = data.ts;
+      }
       if (data.pos !== undefined) { this.target = data.pos; const g = currentTime - this.when; this.when = currentTime; if (g < .08) this.gap += (g - this.gap) * .25; if (data.jump) this.a = this.b = data.pos; }
     };
   }
@@ -279,6 +287,7 @@ class Scratch extends AudioWorkletProcessor {
       const p = ((this.b % n) + n) % n, k = Math.floor(p), f = p - k;
       // A still record is silent, and a slow one is quieter.
       this.loud += (Math.min(1, Math.abs(move) * 3) - this.loud) * fast;
+      while (this.queue.length && this.queue[0][0] <= currentTime + i / sampleRate) this.open = this.queue.shift()[1];
       this.gain += (this.open - this.gain) * fast;
       ch[i] = (this.buf[k] * (1 - f) + this.buf[(k + 1) % n] * f) * this.loud * this.gain;
     }
@@ -288,12 +297,38 @@ class Scratch extends AudioWorkletProcessor {
 }
 registerProcessor('scratch', Scratch);`;
 function sendAngle(jump) { if (node) node.port.postMessage({ pos: angle / (2 * Math.PI) * Math.round(audio.sampleRate * 1.8), jump }); }
-function sendFader() {
-  if (!node) return;
-  // Sharp scratch curve: open almost as soon as the fader leaves the closed side. Deck 1 is closed at the right, deck 2 at the left.
+// Scratch curve: closed at the very edge, fully open about 1 mm in. Deck 1 is closed at the right, deck 2 at the left.
+function openness() {
+  if (!map.fader) return 1;
   const deckOne = deck ? deck === 176 : map.platter && (parseInt(map.platter[0].key) & 15) === 0;
   const away = (deckOne ? 1 - fader : fader), side = map.flip ? 1 - away : away;
-  node.port.postMessage({ open: map.fader ? Math.min(1, Math.max(0, (side - .03) / .05)) : 1 });
+  return Math.min(1, Math.max(0, (side - .006) / .015));
+}
+function sendFader(ts) { if (node) node.port.postMessage({ open: openness(), ts }); }
+// Every fader message is kept with its own time, so quick taps between screen or sound updates still count.
+const faderLog = []; let burst = null, burstText = '';
+function faderMoved(ts) {
+  sendFader(ts);
+  const open = openness() >= .5;
+  if (!burst || ts - burst.end > 700) burst = { start: ts, end: ts, n: 0, opens: 0, lo: 1, hi: 0, open: faderLog.length ? faderLog[faderLog.length - 1][1] : open, since: ts, shortest: Infinity };
+  burst.n++; burst.end = ts; burst.lo = Math.min(burst.lo, fader); burst.hi = Math.max(burst.hi, fader);
+  if (open !== burst.open) {
+    if (open) burst.opens++; else if (burst.opens) burst.shortest = Math.min(burst.shortest, ts - burst.since);
+    burst.open = open; burst.since = ts;
+  }
+  faderLog.push([ts, open]); if (faderLog.length > 4000) faderLog.splice(0, 2000);
+}
+function drawCuts(now) {
+  const c = $('cuts').getContext('2d'), x = ts => 1000 - (now - ts) / 4;
+  c.clearRect(0, 0, 1000, 110); c.fillStyle = '#f2efe8';
+  faderLog.forEach(([ts, open], i) => {
+    const end = i + 1 < faderLog.length ? faderLog[i + 1][0] : now;
+    if (open && end > now - 4000) c.fillRect(x(ts), 15, Math.max(x(end) - x(ts), 1), 80);
+  });
+  if (!burst) return;
+  const b = burst, ms = Math.max(b.end - b.start, 1), pct = v => (v * 100).toFixed(1).replace('.0', '');
+  const text = `Last fader move: opened ${b.opens} time${b.opens === 1 ? '' : 's'}, travelled ${pct(b.lo)} to ${pct(b.hi)} percent, ${b.n} messages in ${Math.round(ms)} milliseconds` + (b.shortest < Infinity ? `, shortest opening ${Math.round(b.shortest)} milliseconds.` : '.');
+  if (text !== burstText) $('burst').textContent = burstText = text;
 }
 $('sound').onclick = async () => {
   try {
@@ -356,6 +391,7 @@ function draw(now) {
   const ys = history.map(h => h[1]), lo = Math.min(...ys), hi = Math.max(...ys), span = Math.max(hi - lo, .1), mid = (hi + lo) / 2;
   history.forEach(([time, a], i) => t[i ? 'lineTo' : 'moveTo'](1000 - (now - time) / 4, 140 - (a - mid) / span * 240));
   t.stroke();
+  drawCuts(now);
   if (document.querySelector('details').open) {
     const text = log.slice(-60).map(hex).join('\n');
     if (text !== logSize) { logSize = text; $('log').textContent = text; $('log').scrollTop = 1e6; }
