@@ -26,14 +26,15 @@ label{color:var(--dim);font-size:14px}
 </head>
 <body>
 <main>
-<h1>Platter Test, version 3</h1>
+<h1>Platter Test, version 4</h1>
 <p id="status" role="status">Plug in your controller, then tap Connect. No gear handy? Drag the platter with your finger.</p>
 <canvas id="platter" width="640" height="640" aria-label="Platter position"></canvas>
 <label>Crossfader</label>
 <div class="track"><div id="knob"></div></div>
 <label>Platter movement, last 4 seconds</label>
 <canvas id="trace" width="1000" height="280"></canvas>
-<div class="row"><button id="connect" class="main">Connect</button></div>
+<div class="row"><button id="connect" class="main">Connect</button><button id="sound" class="main" aria-pressed="false">Turn sound on</button></div>
+<div class="row"><button id="cue">Set sound start here</button><button id="flip" aria-pressed="false">Reverse crossfader</button></div>
 <div class="row">
 <button id="learnP" disabled>Learn platter</button>
 <button id="learnF" disabled>Learn crossfader</button>
@@ -44,7 +45,7 @@ label{color:var(--dim);font-size:14px}
 <script>
 const $ = id => document.getElementById(id);
 const say = t => $('status').textContent = t;
-let access, map = {}, learning = null, seen = {}, forward = {}, angle = 0, last = {}, fader = .5;
+let access, map = {}, learning = null, seen = {}, forward = {}, others = {}, angle = 0, last = {}, fader = .5;
 const history = [], log = [];
 try { map = JSON.parse(localStorage.getItem('platter-map')) || {}; } catch (e) {}
 if (!Array.isArray(map.platter)) delete map.platter; // version 1 learned one direction only
@@ -117,15 +118,18 @@ function onMessage(e) {
   log.push([...d].map(x => x.toString(16).padStart(2, '0')).join(' '));
   if (log.length > 400) log.shift();
   const m = parse(d);
+  if (learning && !m) others[d[0] + ':' + d[1]] = (others[d[0] + ':' + d[1]] || 0) + 1;
   if (!m) return;
   if (learning) (seen[m.key] ||= { max: m.max, values: [] }).values.push(m.value);
   const source = (map.platter || []).find(p => p.key === m.key);
   if (source) {
     angle += step(source.mode, m.value, last[m.key], m.max) * source.scale;
     last[m.key] = m.value;
+    sendAngle();
   }
   if (map.fader && m.key === map.fader.key)
     fader = Math.min(1, Math.max(0, (m.value - map.fader.lo) / (map.fader.hi - map.fader.lo)));
+  if (map.fader && m.key === map.fader.key) sendFader();
 }
 function attach() {
   const names = [];
@@ -147,6 +151,7 @@ $('connect').onclick = async () => {
 function start(kind, button, text) { learning = kind; seen = {}; button.textContent = 'Done'; say(text); }
 $('learnP').onclick = () => {
   if (learning === 'fader') return;
+  if (!learning) others = {};
   if (!learning) return start('forward', $('learnP'), 'Step 1 of 2. Motor off. Turn one platter one full turn clockwise, then tap Done.');
   if (learning === 'forward') {
     if (!Object.values(seen).some(s => s.values.length >= 8)) return say('Not enough movement came through. Keep turning clockwise, then tap Done.');
@@ -155,9 +160,9 @@ $('learnP').onclick = () => {
   }
   learning = null; $('learnP').textContent = 'Learn platter';
   const found = learnTurns(forward, seen);
-  $('report').textContent = `Clockwise: ${summary(forward)}.\nBackwards: ${summary(seen)}.`;
+  $('report').textContent = `Clockwise: ${summary(forward)}.\nBackwards: ${summary(seen)}.\nOther messages: ${Object.entries(others).map(([k, n]) => `${k} came ${n} times`).slice(0, 4).join('; ') || 'none'}.`;
   if (!found) return say('I could not tell the two directions apart. The details below say what the platter sent.');
-  map.platter = found; last = {}; angle = 0; save();
+  map.platter = found; last = {}; angle = 0; save(); sendAngle(true); sendFader();
   say('Platter learned both ways. Give it a scratch, then learn the crossfader.');
 };
 $('learnF').onclick = () => {
@@ -172,17 +177,88 @@ $('learnF').onclick = () => {
   if (!best || range(best[1].values) < best[1].max * .3) return say('The crossfader did not come through. Try a full slide each way.');
   const v = best[1].values;
   map.fader = { key: best[0], lo: Math.min(...v), hi: Math.max(...v) };
-  save(); say('Crossfader learned. Cut away.');
+  save(); sendFader(); say('Crossfader learned. Cut away.');
 };
 $('copy').onclick = async () => {
   try { await navigator.clipboard.writeText(log.join('\n')); say('Messages copied.'); }
   catch (e) { say('Copy was blocked. Select the messages by hand instead.'); }
 };
+// ---- Sound. One turn of the record is 1.8 seconds, as at 33 rpm. The sample starts where the white line points up.
+let audio = null, node = null;
+function makeSample(rate) { // a synthesized "ahh": buzzing voice through three vowel resonances, with a breathy start
+  const out = new Float32Array(Math.round(rate * 1.8)), n = Math.round(rate * .7);
+  const src = new Float32Array(n); let phase = 0;
+  for (let i = 0; i < n; i++) {
+    const t = i / rate; phase = (phase + (165 - 45 * t) / rate) % 1;
+    src[i] = (1 - 2 * phase) * Math.min(1, t / .03) + (Math.random() * 2 - 1) * (.08 + .9 * Math.exp(-t / .02));
+  }
+  for (const [freq, width, gain] of [[730, 90, 1], [1150, 110, .7], [2500, 160, .45]]) {
+    const r = Math.exp(-Math.PI * width / rate), c = 2 * r * Math.cos(2 * Math.PI * freq / rate); let a = 0, b = 0;
+    for (let i = 0; i < n; i++) { const y = src[i] * (1 - r) + c * a - r * r * b; b = a; a = y; out[i] += y * gain; }
+  }
+  let peak = 0;
+  for (let i = 0; i < n; i++) { out[i] *= Math.min(1, i / (rate * .002)) * Math.min(1, (n - i) / (rate * .15)); peak = Math.max(peak, Math.abs(out[i])); }
+  for (let i = 0; i < n; i++) out[i] *= .8 / peak;
+  return out;
+}
+const workletCode = `
+class Scratch extends AudioWorkletProcessor {
+  constructor(o) {
+    super(); this.buf = o.processorOptions.sample; this.target = this.a = this.b = 0; this.open = this.gain = 1; this.loud = 0;
+    this.port.onmessage = ({ data }) => {
+      if (data.open !== undefined) this.open = data.open;
+      if (data.pos !== undefined) { this.target = data.pos; if (data.jump) this.a = this.b = data.pos; }
+    };
+  }
+  process(_, [out]) {
+    const n = this.buf.length, ch = out[0], glide = 1 - Math.exp(-1 / (sampleRate * .008)), fast = 1 - Math.exp(-1 / (sampleRate * .001));
+    for (let i = 0; i < ch.length; i++) {
+      // Two smoothing stages turn the controller's separate steps into continuous motion.
+      this.a += (this.target - this.a) * glide;
+      const move = (this.a - this.b) * glide; this.b += move;
+      const p = ((this.b % n) + n) % n, k = Math.floor(p), f = p - k;
+      // A still record is silent, and a slow one is quieter.
+      this.loud += (Math.min(1, Math.abs(move) * 3) - this.loud) * fast;
+      this.gain += (this.open - this.gain) * fast;
+      ch[i] = (this.buf[k] * (1 - f) + this.buf[(k + 1) % n] * f) * this.loud * this.gain;
+    }
+    for (let c = 1; c < out.length; c++) out[c].set(ch);
+    return true;
+  }
+}
+registerProcessor('scratch', Scratch);`;
+function sendAngle(jump) { if (node) node.port.postMessage({ pos: angle / (2 * Math.PI) * Math.round(audio.sampleRate * 1.8), jump }); }
+function sendFader() {
+  if (!node) return;
+  // Sharp scratch curve: open almost as soon as the fader leaves the closed side. Deck 1 is closed at the right, deck 2 at the left.
+  const deckOne = map.platter && (parseInt(map.platter[0].key) & 15) === 0;
+  const away = (deckOne ? 1 - fader : fader), side = map.flip ? 1 - away : away;
+  node.port.postMessage({ open: map.fader ? Math.min(1, Math.max(0, (side - .03) / .05)) : 1 });
+}
+$('sound').onclick = async () => {
+  try {
+    if (!audio) {
+      const ctx = new AudioContext({ latencyHint: 'interactive' });
+      await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([workletCode], { type: 'text/javascript' })));
+      audio = ctx;
+      node = new AudioWorkletNode(ctx, 'scratch', { numberOfInputs: 0, outputChannelCount: [2], processorOptions: { sample: makeSample(ctx.sampleRate) } });
+      node.connect(ctx.destination); await ctx.resume();
+    } else await (audio.state === 'running' ? audio.suspend() : audio.resume());
+    const on = audio.state === 'running';
+    $('sound').textContent = on ? 'Turn sound off' : 'Turn sound on'; $('sound').setAttribute('aria-pressed', on);
+    sendAngle(true); sendFader();
+    say(on ? 'Sound is on. It starts where the white line points up.' : 'Sound is off.');
+  } catch (e) { say('Sound could not start: ' + e.message); }
+};
+$('cue').onclick = () => { angle = 0; history.length = 0; sendAngle(true); say('The sound now starts at this spot on the record.'); };
+const showFlip = () => { $('flip').textContent = map.flip ? 'Crossfader reversed' : 'Reverse crossfader'; $('flip').setAttribute('aria-pressed', !!map.flip); };
+$('flip').onclick = () => { map.flip = !map.flip; save(); showFlip(); sendFader(); };
+showFlip();
 // Finger control, for trying the page without hardware.
 let grab = null;
 const at = e => { const r = $('platter').getBoundingClientRect(); return Math.atan2(e.clientY - r.top - r.height / 2, e.clientX - r.left - r.width / 2); };
 $('platter').onpointerdown = e => { grab = at(e); $('platter').setPointerCapture(e.pointerId); };
-$('platter').onpointermove = e => { if (grab === null) return; const a = at(e); angle += Math.atan2(Math.sin(a - grab), Math.cos(a - grab)); grab = a; };
+$('platter').onpointermove = e => { if (grab === null) return; const a = at(e); angle += Math.atan2(Math.sin(a - grab), Math.cos(a - grab)); grab = a; sendAngle(); };
 $('platter').onpointerup = $('platter').onpointercancel = () => grab = null;
 
 const p = $('platter').getContext('2d'), t = $('trace').getContext('2d');
@@ -199,7 +275,7 @@ function draw(now) {
   history.push([now, angle]);
   while (history[0][0] < now - 4000) history.shift();
   t.clearRect(0, 0, 1000, 280); t.strokeStyle = '#ff6a3d'; t.lineWidth = 5; t.beginPath();
-  const ys = history.map(h => h[1]), lo = Math.min(...ys), hi = Math.max(...ys), span = Math.max(hi - lo, 1), mid = (hi + lo) / 2;
+  const ys = history.map(h => h[1]), lo = Math.min(...ys), hi = Math.max(...ys), span = Math.max(hi - lo, .1), mid = (hi + lo) / 2;
   history.forEach(([time, a], i) => t[i ? 'lineTo' : 'moveTo'](1000 - (now - time) / 4, 140 - (a - mid) / span * 240));
   t.stroke();
   const text = log.slice(-60).join('\n');
