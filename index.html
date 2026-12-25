@@ -26,7 +26,7 @@ label{color:var(--dim);font-size:14px}
 </head>
 <body>
 <main>
-<h1>Platter Test, version 5</h1>
+<h1>Platter Test, version 6</h1>
 <p id="status" role="status">Plug in your controller, then tap Connect. No gear handy? Drag the platter with your finger.</p>
 <canvas id="platter" width="640" height="640" aria-label="Platter position"></canvas>
 <label>Crossfader</label>
@@ -40,13 +40,15 @@ label{color:var(--dim);font-size:14px}
 <button id="learnP" disabled>Learn platter</button>
 <button id="learnF" disabled>Learn crossfader</button>
 </div>
+<div class="row"><button id="own">Use my own sound</button><button id="hires" disabled>Try high-resolution mode</button></div>
+<input id="file" type="file" accept="audio/*" hidden>
 <p id="report" style="white-space:pre-line;color:var(--dim);font-size:14px"></p>
 <details><summary>Raw messages</summary><pre id="log"></pre><div class="row"><button id="copy">Copy messages</button></div></details>
 </main>
 <script>
 const $ = id => document.getElementById(id);
 const say = t => $('status').textContent = t;
-let access, map = {}, learning = null, seen = {}, forward = {}, others = {}, span = [], angle = 0, last = {}, fader = .5;
+let access, map = {}, learning = null, seen = {}, forward = {}, others = {}, span = [], probe = null, custom = null, angle = 0, last = {}, fader = .5;
 const history = [], log = [];
 try { map = JSON.parse(localStorage.getItem('platter-map')) || {}; } catch (e) {}
 if (!Array.isArray(map.platter)) delete map.platter; // version 1 learned one direction only
@@ -115,6 +117,7 @@ function summary(set) {
 }
 function onMessage(e) {
   const d = e.data;
+  if (probe) probe(d);
   if (d[0] >= 0xf0) return;
   log.push([...d].map(x => x.toString(16).padStart(2, '0')).join(' '));
   if (log.length > 400) log.shift();
@@ -136,7 +139,7 @@ function onMessage(e) {
 function attach() {
   const names = [];
   access.inputs.forEach(i => { i.onmidimessage = onMessage; names.push(i.name); });
-  $('learnP').disabled = $('learnF').disabled = $('learnM').disabled = !names.length;
+  $('learnP').disabled = $('learnF').disabled = $('learnM').disabled = $('hires').disabled = !names.length;
   say(names.length
     ? 'Connected: ' + names.join(', ') + (map.platter ? '. Move the platter.' : '. Now tap Learn platter.')
     : 'MIDI is allowed, but no controller is showing. Check the cable and that the controller has power.');
@@ -239,6 +242,7 @@ class Scratch extends AudioWorkletProcessor {
   constructor(o) {
     super(); this.buf = o.processorOptions.sample; this.target = this.a = this.b = 0; this.open = this.gain = 1; this.loud = 0; this.when = 0; this.gap = .008;
     this.port.onmessage = ({ data }) => {
+      if (data.sample) this.buf = data.sample;
       if (data.open !== undefined) this.open = data.open;
       if (data.pos !== undefined) { this.target = data.pos; const g = currentTime - this.when; this.when = currentTime; if (g < .08) this.gap += (g - this.gap) * .25; if (data.jump) this.a = this.b = data.pos; }
     };
@@ -274,7 +278,7 @@ $('sound').onclick = async () => {
       const ctx = new AudioContext({ latencyHint: 'interactive' });
       await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([workletCode], { type: 'text/javascript' })));
       audio = ctx;
-      node = new AudioWorkletNode(ctx, 'scratch', { numberOfInputs: 0, outputChannelCount: [2], processorOptions: { sample: makeSample(ctx.sampleRate) } });
+      node = new AudioWorkletNode(ctx, 'scratch', { numberOfInputs: 0, outputChannelCount: [2], processorOptions: { sample: custom ? fit(custom, ctx.sampleRate) : makeSample(ctx.sampleRate) } });
       node.connect(ctx.destination); await ctx.resume();
     } else await (audio.state === 'running' ? audio.suspend() : audio.resume());
     const on = audio.state === 'running';
@@ -282,6 +286,65 @@ $('sound').onclick = async () => {
     sendAngle(true); sendFader();
     say(on ? 'Sound is on. It starts where the white line points up.' : 'Sound is off.');
   } catch (e) { say('Sound could not start: ' + e.message); }
+};
+// Your own sample: mixed to mono, then padded so it always starts at the white line.
+function fit(clip, rate) {
+  const turn = Math.round(rate * 1.8), out = new Float32Array(Math.max(1, Math.ceil(clip.length / turn)) * turn);
+  for (let c = 0; c < clip.numberOfChannels; c++) clip.getChannelData(c).forEach((v, i) => { out[i] += v / clip.numberOfChannels; });
+  return out;
+}
+$('own').onclick = () => $('file').click();
+$('file').onchange = async () => {
+  const file = $('file').files[0]; $('file').value = '';
+  if (!file) return;
+  try {
+    const ctx = audio || new OfflineAudioContext(1, 1, 48000), clip = await ctx.decodeAudioData(await file.arrayBuffer());
+    if (clip.duration > 20) return say('That one is over 20 seconds. Pick a short scratch sample.');
+    custom = clip;
+    if (node) node.port.postMessage({ sample: fit(clip, audio.sampleRate) });
+    say('Using ' + file.name + '. ' + (node ? 'Scratch away.' : 'Now turn sound on.'));
+  } catch (e) { say('That file could not be read as audio.'); }
+};
+// ---- High-resolution test. Sends two messages the Mixxx project documents for Serato-compatible controllers:
+// "Serato is here", repeated, and "report your controls". Nothing is stored; power-cycling the controller undoes it.
+const HERE = [0xf0, 0, 0x20, 0x7f, 0x50, 0, 0xf7], STATUS = [0xf0, 0, 0x20, 0x7f, 3, 1, 0xf7];
+const pause = ms => new Promise(r => setTimeout(r, ms));
+async function listen(ms) {
+  const kinds = {}; let n = 0;
+  probe = d => {
+    if (d[0] >= 0xf8) return;
+    const type = d[0] & 0xf0, key = d[0] === 0xf0 ? 'system message' : type === 0xe0 ? 'bend ' + d[0] : d[0] + ':' + d[1];
+    const v = type === 0xe0 ? d[1] | d[2] << 7 : d[0] === 0xf0 ? d.length : d[2];
+    const k = kinds[key] ||= { n: 0, lo: v, hi: v }; k.n++; n++; k.lo = Math.min(k.lo, v); k.hi = Math.max(k.hi, v);
+  };
+  await pause(ms); probe = null;
+  const text = Object.entries(kinds).sort((a, b) => b[1].n - a[1].n).slice(0, 5)
+    .map(([k, x]) => `${k}, ${Math.round(x.n / ms * 1000)} a second, values ${x.lo} to ${x.hi}`).join('; ') || 'nothing';
+  return { kinds, rate: n / ms * 1000, text };
+}
+let beat = null;
+$('hires').onclick = async () => {
+  if (learning || probe) return;
+  if (beat) { clearInterval(beat); beat = null; $('hires').textContent = 'Try high-resolution mode'; return say('Signal stopped. Switch the controller off and on to be sure it is back to normal.'); }
+  try {
+    const full = await navigator.requestMIDIAccess({ sysex: true });
+    const outs = [...full.outputs.values()].filter(o => /ddj|rev7|pioneer/i.test(o.name || ''));
+    if (!outs.length) return say('I could not find a Pioneer controller to signal, so nothing was sent.');
+    access.inputs.forEach(i => { i.onmidimessage = null; });
+    access = full; access.onstatechange = attach; attach();
+    $('hires').disabled = true;
+    say('Keep the platter turning. Listening for 4 seconds before sending anything.');
+    const before = await listen(4000);
+    const signal = m => outs.forEach(o => o.send(m));
+    signal(HERE); signal(STATUS); beat = setInterval(() => signal(HERE), 500);
+    say('Signal sent. Keep the platter turning.');
+    await pause(1500); const after = await listen(5000);
+    $('report').textContent = `Before: ${before.text}.\nAfter: ${after.text}.`;
+    const changed = after.rate > before.rate * 2.5 + 10 || Object.keys(after.kinds).some(k => after.kinds[k].n > 40 && !before.kinds[k]);
+    if (changed) { $('hires').textContent = 'Stop high-resolution signal'; say('Something changed. Read out the Before and After lines below.'); }
+    else { clearInterval(beat); beat = null; say('No change, so this signal is not enough for this controller. The details are below.'); }
+  } catch (e) { clearInterval(beat); beat = null; say('The test could not run: ' + e.message); }
+  $('hires').disabled = false;
 };
 $('cue').onclick = () => { angle = 0; history.length = 0; sendAngle(true); say('The sound now starts at this spot on the record.'); };
 const showFlip = () => { $('flip').textContent = map.flip ? 'Crossfader reversed' : 'Reverse crossfader'; $('flip').setAttribute('aria-pressed', !!map.flip); };
