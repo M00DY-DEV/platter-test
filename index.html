@@ -10,7 +10,7 @@
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
 main{max-width:520px;margin:auto;padding:16px}
 h1{font-size:20px;margin:0 0 4px}
-#status{color:var(--dim);margin:0 0 14px;min-height:46px}
+#status{position:sticky;top:0;z-index:2;background:var(--bg);color:var(--ink);margin:0 -16px 14px;padding:10px 16px;min-height:66px;border-bottom:1px solid var(--line)}
 canvas{display:block;width:100%;background:var(--panel);border-radius:12px;margin-bottom:12px;touch-action:none}
 #platter{width:min(100%,320px);height:auto;margin:0 auto 12px;background:none}
 .track{height:36px;background:var(--panel);border-radius:8px;position:relative;margin-bottom:14px}
@@ -26,7 +26,7 @@ label{color:var(--dim);font-size:14px}
 </head>
 <body>
 <main>
-<h1>Platter Test, version 6</h1>
+<h1>Platter Test, version 7</h1>
 <p id="status" role="status">Plug in your controller, then tap Connect. No gear handy? Drag the platter with your finger.</p>
 <canvas id="platter" width="640" height="640" aria-label="Platter position"></canvas>
 <label>Crossfader</label>
@@ -40,7 +40,7 @@ label{color:var(--dim);font-size:14px}
 <button id="learnP" disabled>Learn platter</button>
 <button id="learnF" disabled>Learn crossfader</button>
 </div>
-<div class="row"><button id="own">Use my own sound</button><button id="hires" disabled>Try high-resolution mode</button></div>
+<div class="row"><button id="own">Use my own sound</button><button id="hires">Try high-resolution mode</button></div>
 <input id="file" type="file" accept="audio/*" hidden>
 <p id="report" style="white-space:pre-line;color:var(--dim);font-size:14px"></p>
 <details><summary>Raw messages</summary><pre id="log"></pre><div class="row"><button id="copy">Copy messages</button></div></details>
@@ -139,7 +139,7 @@ function onMessage(e) {
 function attach() {
   const names = [];
   access.inputs.forEach(i => { i.onmidimessage = onMessage; names.push(i.name); });
-  $('learnP').disabled = $('learnF').disabled = $('learnM').disabled = $('hires').disabled = !names.length;
+  $('learnP').disabled = $('learnF').disabled = $('learnM').disabled = !names.length;
   say(names.length
     ? 'Connected: ' + names.join(', ') + (map.platter ? '. Move the platter.' : '. Now tap Learn platter.')
     : 'MIDI is allowed, but no controller is showing. Check the cable and that the controller has power.');
@@ -322,28 +322,41 @@ async function listen(ms) {
     .map(([k, x]) => `${k}, ${Math.round(x.n / ms * 1000)} a second, values ${x.lo} to ${x.hi}`).join('; ') || 'nothing';
   return { kinds, rate: n / ms * 1000, text };
 }
-let beat = null;
+let beat = null, trusted = null;
+const hiresLabel = t => $('hires').textContent = t;
 $('hires').onclick = async () => {
-  if (learning || probe) return;
+  if (probe) return;
+  if (!access || !access.inputs.size) return say('Tap Connect first, with the controller plugged in. Then try this again.');
+  if (learning) return say('Finish the learning step first: tap Done, then try this again.');
   if (beat) { clearInterval(beat); beat = null; $('hires').textContent = 'Try high-resolution mode'; return say('Signal stopped. Switch the controller off and on to be sure it is back to normal.'); }
   try {
-    const full = await navigator.requestMIDIAccess({ sysex: true });
-    const outs = [...full.outputs.values()].filter(o => /ddj|rev7|pioneer/i.test(o.name || ''));
-    if (!outs.length) return say('I could not find a Pioneer controller to signal, so nothing was sent.');
+    hiresLabel('Waiting for Chrome'); say('Chrome may ask for permission to control your MIDI device. Tap Allow.');
+    const full = await Promise.race([navigator.requestMIDIAccess({ sysex: true }), pause(20000).then(() => null)]);
+    if (!full) { hiresLabel('Try high-resolution mode'); return say('Chrome never gave permission. Tap the icon left of the web address, open Permissions, allow MIDI, then reload.'); }
+    const all = [...full.outputs.values()], label = o => [o.manufacturer, o.name].filter(Boolean).join(' ') || 'unnamed device';
+    let outs = all.filter(o => /ddj|rev.?7|pioneer|alphatheta/i.test(label(o)));
+    if (!outs.length) {
+      const names = all.map(label).join(', ');
+      hiresLabel('Try high-resolution mode');
+      if (!names) return say('Chrome can hear the controller but has no way to send to it, so nothing was sent.');
+      if (trusted !== names) { trusted = names; hiresLabel('Yes, that is my Rev 7'); return say('The only device I can send to is called: ' + names + '. If that is your Rev 7, tap the button again. Nothing has been sent yet.'); }
+      outs = all;
+    }
     access.inputs.forEach(i => { i.onmidimessage = null; });
     access = full; access.onstatechange = attach; attach();
     $('hires').disabled = true;
-    say('Keep the platter turning. Listening for 4 seconds before sending anything.');
+    hiresLabel('Listening, 1 of 2'); say('Keep the platter turning. Listening for 4 seconds before sending anything.');
     const before = await listen(4000);
     const signal = m => outs.forEach(o => o.send(m));
     signal(HERE); signal(STATUS); beat = setInterval(() => signal(HERE), 500);
-    say('Signal sent. Keep the platter turning.');
+    hiresLabel('Listening, 2 of 2'); say('Signal sent. Keep the platter turning.');
     await pause(1500); const after = await listen(5000);
     $('report').textContent = `Before: ${before.text}.\nAfter: ${after.text}.`;
     const changed = after.rate > before.rate * 2.5 + 10 || Object.keys(after.kinds).some(k => after.kinds[k].n > 40 && !before.kinds[k]);
-    if (changed) { $('hires').textContent = 'Stop high-resolution signal'; say('Something changed. Read out the Before and After lines below.'); }
-    else { clearInterval(beat); beat = null; say('No change, so this signal is not enough for this controller. The details are below.'); }
-  } catch (e) { clearInterval(beat); beat = null; say('The test could not run: ' + e.message); }
+    $('report').scrollIntoView({ block: 'center' });
+    if (changed) { hiresLabel('Stop high-resolution signal'); say('Something changed. Read out the Before and After lines.'); }
+    else { clearInterval(beat); beat = null; hiresLabel('Try high-resolution mode'); say('No change, so this signal is not enough for this controller. The details are below.'); }
+  } catch (e) { clearInterval(beat); beat = null; hiresLabel('Try high-resolution mode'); say('The test could not run: ' + e.message); }
   $('hires').disabled = false;
 };
 $('cue').onclick = () => { angle = 0; history.length = 0; sendAngle(true); say('The sound now starts at this spot on the record.'); };
