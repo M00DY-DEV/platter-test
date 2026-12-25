@@ -26,7 +26,7 @@ label{color:var(--dim);font-size:14px}
 </head>
 <body>
 <main>
-<h1>Platter Test</h1>
+<h1>Platter Test, version 2</h1>
 <p id="status" role="status">Plug in your controller, then tap Connect. No gear handy? Drag the platter with your finger.</p>
 <canvas id="platter" width="640" height="640" aria-label="Platter position"></canvas>
 <label>Crossfader</label>
@@ -38,14 +38,16 @@ label{color:var(--dim);font-size:14px}
 <button id="learnP" disabled>Learn platter</button>
 <button id="learnF" disabled>Learn crossfader</button>
 </div>
+<p id="report" style="white-space:pre-line;color:var(--dim);font-size:14px"></p>
 <details><summary>Raw messages</summary><pre id="log"></pre><div class="row"><button id="copy">Copy messages</button></div></details>
 </main>
 <script>
 const $ = id => document.getElementById(id);
 const say = t => $('status').textContent = t;
-let access, map = {}, learning = null, seen = {}, angle = 0, last = null, fader = .5;
+let access, map = {}, learning = null, seen = {}, forward = {}, angle = 0, last = {}, fader = .5;
 const history = [], log = [];
 try { map = JSON.parse(localStorage.getItem('platter-map')) || {}; } catch (e) {}
+if (!Array.isArray(map.platter)) delete map.platter; // version 1 learned one direction only
 const save = () => { try { localStorage.setItem('platter-map', JSON.stringify(map)); } catch (e) {} };
 
 // Pitch bend carries a 14-bit value; everything else is identified by status + control number.
@@ -55,22 +57,53 @@ function parse(d) {
   if (type === 0xb0) return { key: d[0] + ':' + d[1], value: d[2], max: 128 };
   return null;
 }
-// Controllers report rotation as steps around 64, signed steps, or an absolute position that wraps.
-function guessMode(values, max) {
-  if (max > 128) return 'abs';
-  const share = f => values.filter(f).length / values.length;
-  if (share(v => Math.abs(v - 64) <= 24) > .9) return 'rel64';
-  if (share(v => v <= 24 || v >= 104) > .9) return 'signed';
-  return 'abs';
-}
+// Rotation arrives as steps around the middle value, as signed steps, or as an absolute position that wraps.
 function step(mode, value, prev, max) {
-  if (mode === 'rel64') return value - 64;
-  if (mode === 'signed') return value > 63 ? value - 128 : value;
-  if (prev === null) return 0;
+  if (mode === 'center') return value - max / 2;
+  if (mode === 'signed') return value >= max / 2 ? value - max : value;
+  if (prev === undefined) return 0;
   let d = value - prev;
   if (d > max / 2) d -= max;
   if (d < -max / 2) d += max;
   return d;
+}
+function total(mode, { values, max }) {
+  let sum = 0, prev;
+  for (const v of values) { sum += step(mode, v, prev, max); prev = v; }
+  return sum;
+}
+// Steps stay on one side of the middle for a whole turn; a position crosses it.
+function guessMode({ values, max }) {
+  const mid = max / 2, high = values.filter(v => v > mid).length / values.length;
+  if (high > .1 && high < .9) return 'abs';
+  const spread = values.reduce((a, v) => a + Math.abs(v - mid), 0) / values.length;
+  return spread < max / 4 ? 'center' : 'signed';
+}
+const count = (set, k) => set[k] ? set[k].values.length : 0;
+function learnTurns(fwd, back) {
+  const turn = 2 * Math.PI, keys = [...new Set([...Object.keys(fwd), ...Object.keys(back)])];
+  // Best case: one control that counts up one way and down the other.
+  const both = keys.filter(k => count(fwd, k) >= 8 && count(back, k) >= 8).map(key => {
+    const a = guessMode(fwd[key]), mode = a === guessMode(back[key]) ? a : 'abs';
+    const f = total(mode, fwd[key]), b = total(mode, back[key]);
+    return { key, mode, f, b, error: Math.abs(f + b) / Math.max(Math.abs(f), Math.abs(b), 1) };
+  }).filter(c => c.f * c.b < 0 && c.error < .4).sort((x, y) => count(fwd, y.key) - count(fwd, x.key));
+  if (both[0]) { const c = both[0]; return [{ key: c.key, mode: c.mode, scale: 2 * turn / (c.f - c.b) }]; }
+  // Otherwise: a separate control for each direction.
+  const only = (set, other, sign) => {
+    const key = keys.filter(k => count(set, k) >= 8 && count(other, k) < count(set, k) * .15)
+      .sort((x, y) => count(set, y) - count(set, x))[0];
+    if (!key) return null;
+    const mode = guessMode(set[key]), sum = total(mode, set[key]);
+    return sum ? { key, mode, scale: sign * turn / sum } : null;
+  };
+  const f = only(fwd, back, 1), b = only(back, fwd, -1);
+  return f && b ? [f, b] : null;
+}
+// Short enough to read out loud.
+function summary(set) {
+  return Object.entries(set).sort((a, b) => b[1].values.length - a[1].values.length).slice(0, 4).map(([k, { values }]) =>
+    `${k} came ${values.length} times, values ${Math.min(...values)} to ${Math.max(...values)}`).join('; ') || 'nothing';
 }
 function onMessage(e) {
   const d = e.data;
@@ -80,9 +113,10 @@ function onMessage(e) {
   const m = parse(d);
   if (!m) return;
   if (learning) (seen[m.key] ||= { max: m.max, values: [] }).values.push(m.value);
-  if (map.platter && m.key === map.platter.key) {
-    angle += step(map.platter.mode, m.value, last, m.max) * map.platter.scale;
-    last = m.value;
+  const source = (map.platter || []).find(p => p.key === m.key);
+  if (source) {
+    angle += step(source.mode, m.value, last[m.key], m.max) * source.scale;
+    last[m.key] = m.value;
   }
   if (map.fader && m.key === map.fader.key)
     fader = Math.min(1, Math.max(0, (m.value - map.fader.lo) / (map.fader.hi - map.fader.lo)));
@@ -107,23 +141,25 @@ $('connect').onclick = async () => {
 function start(kind, button, text) { learning = kind; seen = {}; button.textContent = 'Done'; say(text); }
 $('learnP').onclick = () => {
   if (learning === 'fader') return;
-  if (!learning) return start('platter', $('learnP'), 'Motor off. Turn one platter exactly one full turn clockwise, then tap Done.');
+  if (!learning) return start('forward', $('learnP'), 'Step 1 of 2. Motor off. Turn one platter one full turn clockwise, then tap Done.');
+  if (learning === 'forward') {
+    if (!Object.values(seen).some(s => s.values.length >= 8)) return say('Not enough movement came through. Keep turning clockwise, then tap Done.');
+    forward = seen;
+    return start('back', $('learnP'), 'Step 2 of 2. Same platter, one full turn backwards, then tap Done.');
+  }
   learning = null; $('learnP').textContent = 'Learn platter';
-  const best = Object.entries(seen).sort((a, b) => b[1].values.length - a[1].values.length)[0];
-  if (!best || best[1].values.length < 8) return say('Not enough movement came through. Try again, and check Raw messages.');
-  const [key, { values, max }] = best, mode = guessMode(values, max);
-  let total = 0, prev = null;
-  for (const v of values) { total += step(mode, v, prev, max); prev = v; }
-  if (!total) return say('The movement cancelled itself out. Try one clean clockwise turn.');
-  map.platter = { key, mode, scale: 2 * Math.PI / total };
-  last = null; angle = 0; save(); say('Platter learned. Give it a scratch, then learn the crossfader.');
+  const found = learnTurns(forward, seen);
+  $('report').textContent = `Clockwise: ${summary(forward)}.\nBackwards: ${summary(seen)}.`;
+  if (!found) return say('I could not tell the two directions apart. The details below say what the platter sent.');
+  map.platter = found; last = {}; angle = 0; save();
+  say('Platter learned both ways. Give it a scratch, then learn the crossfader.');
 };
 $('learnF').onclick = () => {
-  if (learning === 'platter') return;
+  if (learning && learning !== 'fader') return;
   if (!learning) return start('fader', $('learnF'), 'Slide the crossfader fully left, then fully right, then tap Done.');
   learning = null; $('learnF').textContent = 'Learn crossfader';
   const range = v => Math.max(...v) - Math.min(...v);
-  let list = Object.entries(seen).filter(([k]) => !map.platter || k !== map.platter.key);
+  let list = Object.entries(seen).filter(([k]) => !(map.platter || []).some(p => p.key === k));
   // Drop the fine half of a 14-bit pair: control N+32 repeats control N.
   list = list.filter(([k]) => { const [s, c] = k.split(':').map(Number); return !(c >= 32 && c < 64 && seen[s + ':' + (c - 32)]); });
   const best = list.sort((a, b) => range(b[1].values) / b[1].max - range(a[1].values) / a[1].max)[0];
