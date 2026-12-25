@@ -26,7 +26,7 @@ label{color:var(--dim);font-size:14px}
 </head>
 <body>
 <main>
-<h1>Platter Test, version 4</h1>
+<h1>Platter Test, version 5</h1>
 <p id="status" role="status">Plug in your controller, then tap Connect. No gear handy? Drag the platter with your finger.</p>
 <canvas id="platter" width="640" height="640" aria-label="Platter position"></canvas>
 <label>Crossfader</label>
@@ -34,6 +34,7 @@ label{color:var(--dim);font-size:14px}
 <label>Platter movement, last 4 seconds</label>
 <canvas id="trace" width="1000" height="280"></canvas>
 <div class="row"><button id="connect" class="main">Connect</button><button id="sound" class="main" aria-pressed="false">Turn sound on</button></div>
+<div class="row"><button id="learnM" disabled>Learn motor speed</button><button id="motor" aria-pressed="false" disabled>Motor mode: off</button></div>
 <div class="row"><button id="cue">Set sound start here</button><button id="flip" aria-pressed="false">Reverse crossfader</button></div>
 <div class="row">
 <button id="learnP" disabled>Learn platter</button>
@@ -45,7 +46,7 @@ label{color:var(--dim);font-size:14px}
 <script>
 const $ = id => document.getElementById(id);
 const say = t => $('status').textContent = t;
-let access, map = {}, learning = null, seen = {}, forward = {}, others = {}, angle = 0, last = {}, fader = .5;
+let access, map = {}, learning = null, seen = {}, forward = {}, others = {}, span = [], angle = 0, last = {}, fader = .5;
 const history = [], log = [];
 try { map = JSON.parse(localStorage.getItem('platter-map')) || {}; } catch (e) {}
 if (!Array.isArray(map.platter)) delete map.platter; // version 1 learned one direction only
@@ -121,9 +122,10 @@ function onMessage(e) {
   if (learning && !m) others[d[0] + ':' + d[1]] = (others[d[0] + ':' + d[1]] || 0) + 1;
   if (!m) return;
   if (learning) (seen[m.key] ||= { max: m.max, values: [] }).values.push(m.value);
+  if (learning === 'motor') { span[0] ??= e.timeStamp; span[1] = e.timeStamp; }
   const source = (map.platter || []).find(p => p.key === m.key);
   if (source) {
-    angle += step(source.mode, m.value, last[m.key], m.max) * source.scale;
+    angle += step(source.mode, m.value, last[m.key], m.max) * source.scale * (map.motorOn ? map.motorRatio : 1);
     last[m.key] = m.value;
     sendAngle();
   }
@@ -134,7 +136,7 @@ function onMessage(e) {
 function attach() {
   const names = [];
   access.inputs.forEach(i => { i.onmidimessage = onMessage; names.push(i.name); });
-  $('learnP').disabled = $('learnF').disabled = !names.length;
+  $('learnP').disabled = $('learnF').disabled = $('learnM').disabled = !names.length;
   say(names.length
     ? 'Connected: ' + names.join(', ') + (map.platter ? '. Move the platter.' : '. Now tap Learn platter.')
     : 'MIDI is allowed, but no controller is showing. Check the cable and that the controller has power.');
@@ -150,7 +152,7 @@ $('connect').onclick = async () => {
 };
 function start(kind, button, text) { learning = kind; seen = {}; button.textContent = 'Done'; say(text); }
 $('learnP').onclick = () => {
-  if (learning === 'fader') return;
+  if (learning === 'fader' || learning === 'motor') return;
   if (!learning) others = {};
   if (!learning) return start('forward', $('learnP'), 'Step 1 of 2. Motor off. Turn one platter one full turn clockwise, then tap Done.');
   if (learning === 'forward') {
@@ -162,9 +164,40 @@ $('learnP').onclick = () => {
   const found = learnTurns(forward, seen);
   $('report').textContent = `Clockwise: ${summary(forward)}.\nBackwards: ${summary(seen)}.\nOther messages: ${Object.entries(others).map(([k, n]) => `${k} came ${n} times`).slice(0, 4).join('; ') || 'none'}.`;
   if (!found) return say('I could not tell the two directions apart. The details below say what the platter sent.');
-  map.platter = found; last = {}; angle = 0; save(); sendAngle(true); sendFader();
+  map.platter = found; delete map.motorRatio; map.motorOn = false; showMotor(); last = {}; angle = 0; save(); sendAngle(true); sendFader();
   say('Platter learned both ways. Give it a scratch, then learn the crossfader.');
 };
+// The motor turns at a known 33 1/3 rpm, so it tells us exactly how much record each message is worth while it runs.
+const RPM33 = 100 / 3 / 60 * 2 * Math.PI; // radians per second
+function showMotor() {
+  $('motor').disabled = !map.motorRatio;
+  $('motor').textContent = 'Motor mode: ' + (map.motorOn ? 'on' : 'off'); $('motor').setAttribute('aria-pressed', !!map.motorOn);
+}
+function finishMotor() {
+  learning = null; $('learnM').textContent = 'Learn motor speed';
+  const seconds = (span[1] - span[0]) / 1000 || 0;
+  const noise = Object.entries(others).map(([k, n]) => `${k} came ${n} times`).slice(0, 4).join('; ') || 'none';
+  $('report').textContent = `Motor, ${seconds.toFixed(1)} seconds: ${summary(seen)}.\nOther messages: ${noise}.`;
+  const source = map.platter.find(p => count(seen, p.key) >= 20);
+  if (!source || seconds < 2) return say('The learned platter hardly sent anything. Start the motor on that same platter, then try again.');
+  const net = total(source.mode, seen[source.key]);
+  // If the values flip back and forth, a count of them is not a distance.
+  if (source.mode === 'tick' && Math.abs(net) < seen[source.key].values.length * .8)
+    return say('With the motor on, the platter sends something I cannot read yet. The details below say what.');
+  const ratio = RPM33 / (net / seconds) / source.scale;
+  if (!isFinite(ratio) || ratio <= 0) return say('The motor looked like it was running backwards. Try again with it playing forwards.');
+  map.motorRatio = ratio; map.motorOn = true; save(); showMotor();
+  say('Motor speed learned. The record on screen should now turn at the same speed as the real one.');
+}
+$('learnM').onclick = () => {
+  if (learning) return;
+  if (!map.platter) return say('Learn the platter with the motor off first.');
+  others = {}; span = [];
+  start('motor', $('learnM'), 'Hands off the platter. It should already be spinning at 33. Measuring for 5 seconds.');
+  $('learnM').textContent = 'Measuring'; setTimeout(finishMotor, 5000);
+};
+$('motor').onclick = () => { map.motorOn = !map.motorOn; save(); showMotor(); };
+showMotor();
 $('learnF').onclick = () => {
   if (learning && learning !== 'fader') return;
   if (!learning) return start('fader', $('learnF'), 'Slide the crossfader fully left, then fully right, then tap Done.');
@@ -204,14 +237,14 @@ function makeSample(rate) { // a synthesized "ahh": buzzing voice through three 
 const workletCode = `
 class Scratch extends AudioWorkletProcessor {
   constructor(o) {
-    super(); this.buf = o.processorOptions.sample; this.target = this.a = this.b = 0; this.open = this.gain = 1; this.loud = 0;
+    super(); this.buf = o.processorOptions.sample; this.target = this.a = this.b = 0; this.open = this.gain = 1; this.loud = 0; this.when = 0; this.gap = .008;
     this.port.onmessage = ({ data }) => {
       if (data.open !== undefined) this.open = data.open;
-      if (data.pos !== undefined) { this.target = data.pos; if (data.jump) this.a = this.b = data.pos; }
+      if (data.pos !== undefined) { this.target = data.pos; const g = currentTime - this.when; this.when = currentTime; if (g < .08) this.gap += (g - this.gap) * .25; if (data.jump) this.a = this.b = data.pos; }
     };
   }
   process(_, [out]) {
-    const n = this.buf.length, ch = out[0], glide = 1 - Math.exp(-1 / (sampleRate * .008)), fast = 1 - Math.exp(-1 / (sampleRate * .001));
+    const n = this.buf.length, ch = out[0], glide = 1 - Math.exp(-1 / (sampleRate * Math.min(.03, Math.max(.005, this.gap)))), fast = 1 - Math.exp(-1 / (sampleRate * .001));
     for (let i = 0; i < ch.length; i++) {
       // Two smoothing stages turn the controller's separate steps into continuous motion.
       this.a += (this.target - this.a) * glide;
