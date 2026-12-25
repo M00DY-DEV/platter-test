@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Platter Test</title>
+<style>
+:root{--bg:#14161a;--panel:#1f2329;--ink:#f2efe8;--dim:#a3a8b0;--hot:#ff6a3d;--line:#363c45}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{max-width:520px;margin:auto;padding:16px}
+h1{font-size:20px;margin:0 0 4px}
+#status{color:var(--dim);margin:0 0 14px;min-height:46px}
+canvas{display:block;width:100%;background:var(--panel);border-radius:12px;margin-bottom:12px;touch-action:none}
+#platter{width:min(100%,320px);height:auto;margin:0 auto 12px;background:none}
+.track{height:36px;background:var(--panel);border-radius:8px;position:relative;margin-bottom:14px}
+#knob{position:absolute;top:3px;width:28px;height:30px;border-radius:5px;background:var(--hot);left:calc(50% - 14px)}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+button{flex:1 1 140px;min-height:48px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--ink);font:inherit;font-weight:600}
+button.main{background:var(--hot);color:#1a0d07;border-color:var(--hot)}
+button:disabled{opacity:.4}
+button:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+pre{background:var(--panel);border-radius:8px;padding:10px;height:170px;overflow:auto;font-size:13px;margin:8px 0;white-space:pre-wrap}
+label{color:var(--dim);font-size:14px}
+</style>
+</head>
+<body>
+<main>
+<h1>Platter Test</h1>
+<p id="status" role="status">Plug in your controller, then tap Connect. No gear handy? Drag the platter with your finger.</p>
+<canvas id="platter" width="640" height="640" aria-label="Platter position"></canvas>
+<label>Crossfader</label>
+<div class="track"><div id="knob"></div></div>
+<label>Platter movement, last 4 seconds</label>
+<canvas id="trace" width="1000" height="280"></canvas>
+<div class="row"><button id="connect" class="main">Connect</button></div>
+<div class="row">
+<button id="learnP" disabled>Learn platter</button>
+<button id="learnF" disabled>Learn crossfader</button>
+</div>
+<details><summary>Raw messages</summary><pre id="log"></pre><div class="row"><button id="copy">Copy messages</button></div></details>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const say = t => $('status').textContent = t;
+let access, map = {}, learning = null, seen = {}, angle = 0, last = null, fader = .5;
+const history = [], log = [];
+try { map = JSON.parse(localStorage.getItem('platter-map')) || {}; } catch (e) {}
+const save = () => { try { localStorage.setItem('platter-map', JSON.stringify(map)); } catch (e) {} };
+
+// Pitch bend carries a 14-bit value; everything else is identified by status + control number.
+function parse(d) {
+  const type = d[0] & 0xf0;
+  if (type === 0xe0) return { key: String(d[0]), value: d[1] | d[2] << 7, max: 16384 };
+  if (type === 0xb0) return { key: d[0] + ':' + d[1], value: d[2], max: 128 };
+  return null;
+}
+// Controllers report rotation as steps around 64, signed steps, or an absolute position that wraps.
+function guessMode(values, max) {
+  if (max > 128) return 'abs';
+  const share = f => values.filter(f).length / values.length;
+  if (share(v => Math.abs(v - 64) <= 24) > .9) return 'rel64';
+  if (share(v => v <= 24 || v >= 104) > .9) return 'signed';
+  return 'abs';
+}
+function step(mode, value, prev, max) {
+  if (mode === 'rel64') return value - 64;
+  if (mode === 'signed') return value > 63 ? value - 128 : value;
+  if (prev === null) return 0;
+  let d = value - prev;
+  if (d > max / 2) d -= max;
+  if (d < -max / 2) d += max;
+  return d;
+}
+function onMessage(e) {
+  const d = e.data;
+  if (d[0] >= 0xf0) return;
+  log.push([...d].map(x => x.toString(16).padStart(2, '0')).join(' '));
+  if (log.length > 400) log.shift();
+  const m = parse(d);
+  if (!m) return;
+  if (learning) (seen[m.key] ||= { max: m.max, values: [] }).values.push(m.value);
+  if (map.platter && m.key === map.platter.key) {
+    angle += step(map.platter.mode, m.value, last, m.max) * map.platter.scale;
+    last = m.value;
+  }
+  if (map.fader && m.key === map.fader.key)
+    fader = Math.min(1, Math.max(0, (m.value - map.fader.lo) / (map.fader.hi - map.fader.lo)));
+}
+function attach() {
+  const names = [];
+  access.inputs.forEach(i => { i.onmidimessage = onMessage; names.push(i.name); });
+  $('learnP').disabled = $('learnF').disabled = !names.length;
+  say(names.length
+    ? 'Connected: ' + names.join(', ') + (map.platter ? '. Move the platter.' : '. Now tap Learn platter.')
+    : 'MIDI is allowed, but no controller is showing. Check the cable and that the controller has power.');
+}
+$('connect').onclick = async () => {
+  if (!navigator.requestMIDIAccess)
+    return say('MIDI is unavailable here. Use Chrome, and open the page from an https address.');
+  try {
+    access = await navigator.requestMIDIAccess();
+    access.onstatechange = attach;
+    attach();
+  } catch (e) { say('MIDI access was blocked: ' + e.message); }
+};
+function start(kind, button, text) { learning = kind; seen = {}; button.textContent = 'Done'; say(text); }
+$('learnP').onclick = () => {
+  if (learning === 'fader') return;
+  if (!learning) return start('platter', $('learnP'), 'Motor off. Turn one platter exactly one full turn clockwise, then tap Done.');
+  learning = null; $('learnP').textContent = 'Learn platter';
+  const best = Object.entries(seen).sort((a, b) => b[1].values.length - a[1].values.length)[0];
+  if (!best || best[1].values.length < 8) return say('Not enough movement came through. Try again, and check Raw messages.');
+  const [key, { values, max }] = best, mode = guessMode(values, max);
+  let total = 0, prev = null;
+  for (const v of values) { total += step(mode, v, prev, max); prev = v; }
+  if (!total) return say('The movement cancelled itself out. Try one clean clockwise turn.');
+  map.platter = { key, mode, scale: 2 * Math.PI / total };
+  last = null; angle = 0; save(); say('Platter learned. Give it a scratch, then learn the crossfader.');
+};
+$('learnF').onclick = () => {
+  if (learning === 'platter') return;
+  if (!learning) return start('fader', $('learnF'), 'Slide the crossfader fully left, then fully right, then tap Done.');
+  learning = null; $('learnF').textContent = 'Learn crossfader';
+  const range = v => Math.max(...v) - Math.min(...v);
+  let list = Object.entries(seen).filter(([k]) => !map.platter || k !== map.platter.key);
+  // Drop the fine half of a 14-bit pair: control N+32 repeats control N.
+  list = list.filter(([k]) => { const [s, c] = k.split(':').map(Number); return !(c >= 32 && c < 64 && seen[s + ':' + (c - 32)]); });
+  const best = list.sort((a, b) => range(b[1].values) / b[1].max - range(a[1].values) / a[1].max)[0];
+  if (!best || range(best[1].values) < best[1].max * .3) return say('The crossfader did not come through. Try a full slide each way.');
+  const v = best[1].values;
+  map.fader = { key: best[0], lo: Math.min(...v), hi: Math.max(...v) };
+  save(); say('Crossfader learned. Cut away.');
+};
+$('copy').onclick = async () => {
+  try { await navigator.clipboard.writeText(log.join('\n')); say('Messages copied.'); }
+  catch (e) { say('Copy was blocked. Select the messages by hand instead.'); }
+};
+// Finger control, for trying the page without hardware.
+let grab = null;
+const at = e => { const r = $('platter').getBoundingClientRect(); return Math.atan2(e.clientY - r.top - r.height / 2, e.clientX - r.left - r.width / 2); };
+$('platter').onpointerdown = e => { grab = at(e); $('platter').setPointerCapture(e.pointerId); };
+$('platter').onpointermove = e => { if (grab === null) return; const a = at(e); angle += Math.atan2(Math.sin(a - grab), Math.cos(a - grab)); grab = a; };
+$('platter').onpointerup = $('platter').onpointercancel = () => grab = null;
+
+const p = $('platter').getContext('2d'), t = $('trace').getContext('2d');
+let logSize = '';
+function draw(now) {
+  p.clearRect(0, 0, 640, 640); p.save(); p.translate(320, 320); p.rotate(angle);
+  p.fillStyle = '#08090b'; p.beginPath(); p.arc(0, 0, 310, 0, 7); p.fill();
+  p.strokeStyle = '#2a2f37'; p.lineWidth = 2;
+  for (let r = 130; r < 305; r += 18) { p.beginPath(); p.arc(0, 0, r, 0, 7); p.stroke(); }
+  p.fillStyle = '#ff6a3d'; p.beginPath(); p.arc(0, 0, 105, 0, 7); p.fill();
+  p.fillStyle = '#f2efe8'; p.fillRect(-7, -308, 14, 205);
+  p.fillStyle = '#08090b'; p.beginPath(); p.arc(0, 0, 9, 0, 7); p.fill(); p.restore();
+  $('knob').style.left = `calc(${fader} * (100% - 28px))`;
+  history.push([now, angle]);
+  while (history[0][0] < now - 4000) history.shift();
+  t.clearRect(0, 0, 1000, 280); t.strokeStyle = '#ff6a3d'; t.lineWidth = 5; t.beginPath();
+  const ys = history.map(h => h[1]), lo = Math.min(...ys), hi = Math.max(...ys), span = Math.max(hi - lo, 1), mid = (hi + lo) / 2;
+  history.forEach(([time, a], i) => t[i ? 'lineTo' : 'moveTo'](1000 - (now - time) / 4, 140 - (a - mid) / span * 240));
+  t.stroke();
+  const text = log.slice(-60).join('\n');
+  if (text !== logSize) { logSize = text; $('log').textContent = text; $('log').scrollTop = 1e6; }
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>
