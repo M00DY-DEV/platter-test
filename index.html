@@ -26,21 +26,22 @@ label{color:var(--dim);font-size:14px}
 </head>
 <body>
 <main>
-<h1>Platter Test, version 7</h1>
+<h1>Platter Test, version 8</h1>
 <p id="status" role="status">Plug in your controller, then tap Connect. No gear handy? Drag the platter with your finger.</p>
 <canvas id="platter" width="640" height="640" aria-label="Platter position"></canvas>
+<p id="detail" style="text-align:center;margin:0 0 12px;color:var(--dim);font-size:14px"></p>
 <label>Crossfader</label>
 <div class="track"><div id="knob"></div></div>
 <label>Platter movement, last 4 seconds</label>
 <canvas id="trace" width="1000" height="280"></canvas>
 <div class="row"><button id="connect" class="main">Connect</button><button id="sound" class="main" aria-pressed="false">Turn sound on</button></div>
-<div class="row"><button id="learnM" disabled>Learn motor speed</button><button id="motor" aria-pressed="false" disabled>Motor mode: off</button></div>
+<div class="row" id="motorRow"><button id="learnM" disabled>Learn motor speed</button><button id="motor" aria-pressed="false" disabled>Motor mode: off</button></div>
 <div class="row"><button id="cue">Set sound start here</button><button id="flip" aria-pressed="false">Reverse crossfader</button></div>
 <div class="row">
 <button id="learnP" disabled>Learn platter</button>
 <button id="learnF" disabled>Learn crossfader</button>
 </div>
-<div class="row"><button id="own">Use my own sound</button><button id="hires">Try high-resolution mode</button></div>
+<div class="row"><button id="own">Use my own sound</button></div>
 <input id="file" type="file" accept="audio/*" hidden>
 <p id="report" style="white-space:pre-line;color:var(--dim);font-size:14px"></p>
 <details><summary>Raw messages</summary><pre id="log"></pre><div class="row"><button id="copy">Copy messages</button></div></details>
@@ -48,7 +49,7 @@ label{color:var(--dim);font-size:14px}
 <script>
 const $ = id => document.getElementById(id);
 const say = t => $('status').textContent = t;
-let access, map = {}, learning = null, seen = {}, forward = {}, others = {}, span = [], probe = null, custom = null, angle = 0, last = {}, fader = .5;
+let access, map = {}, learning = null, seen = {}, forward = {}, others = {}, span = [], custom = null, angle = 0, last = {}, fader = .5;
 const history = [], log = [];
 try { map = JSON.parse(localStorage.getItem('platter-map')) || {}; } catch (e) {}
 if (!Array.isArray(map.platter)) delete map.platter; // version 1 learned one direction only
@@ -115,17 +116,35 @@ function summary(set) {
   return Object.entries(set).sort((a, b) => b[1].values.length - a[1].values.length).slice(0, 4).map(([k, { values }]) =>
     `${k} came ${values.length} times, values ${Math.min(...values)} to ${Math.max(...values)}`).join('; ') || 'nothing';
 }
+// ---- DDJ-REV7 platter: control 34 on channel 1 (left deck) or 2 (right deck).
+// Motor running: a message every millisecond, 64 plus or minus the distance moved, 10080.7 steps per turn.
+//   Check: 33 1/3 rpm is 5.6 steps per message, and a real unit read 69 to 70.
+// Motor off: only a direction, 127 or 0, about 230 to a hand turn. Good for a rough look, not for scoring.
+const FINE = 2 * Math.PI / 10080.7, ROUGH = 2 * Math.PI / 230;
+let rev7 = false, deck = 0, fineAt = -1e9, detail = '';
+function rev7Move(value, now) {
+  // 127 and 0 are also the largest fine steps, so they count as fine only in the middle of a fine stream.
+  const fine = (value !== 127 && value !== 0) || now - fineAt < 60;
+  if (value !== 127 && value !== 0) fineAt = now;
+  const text = fine ? 'Platter detail: high' : 'Platter detail: basic. Start the motor for accurate tracking.';
+  if (text !== detail) $('detail').textContent = detail = text;
+  return fine ? (value - 64) * FINE : (value ? ROUGH : -ROUGH);
+}
 function onMessage(e) {
   const d = e.data;
-  if (probe) probe(d);
   if (d[0] >= 0xf0) return;
-  log.push([...d].map(x => x.toString(16).padStart(2, '0')).join(' '));
-  if (log.length > 400) log.shift();
+  log.push(d); if (log.length > 800) log.splice(0, 400);
   const m = parse(d);
   if (learning && !m) others[d[0] + ':' + d[1]] = (others[d[0] + ':' + d[1]] || 0) + 1;
   if (!m) return;
   if (learning) (seen[m.key] ||= { max: m.max, values: [] }).values.push(m.value);
   if (learning === 'motor') { span[0] ??= e.timeStamp; span[1] = e.timeStamp; }
+  if (rev7 && d[1] === 34 && (d[0] === 176 || d[0] === 177)) {
+    // Follow the learned deck, or else whichever platter moves first.
+    deck ||= map.platter ? parseInt(map.platter[0].key) : d[0];
+    if (d[0] === deck) { angle += rev7Move(d[2], e.timeStamp ?? performance.now()); sendAngle(); }
+    return;
+  }
   const source = (map.platter || []).find(p => p.key === m.key);
   if (source) {
     angle += step(source.mode, m.value, last[m.key], m.max) * source.scale * (map.motorOn ? map.motorRatio : 1);
@@ -137,11 +156,13 @@ function onMessage(e) {
   if (map.fader && m.key === map.fader.key) sendFader();
 }
 function attach() {
-  const names = [];
-  access.inputs.forEach(i => { i.onmidimessage = onMessage; names.push(i.name); });
+  const names = []; rev7 = false;
+  access.inputs.forEach(i => { i.onmidimessage = onMessage; names.push(i.name); if (/rev.?7/i.test(i.name || '')) rev7 = true; });
+  if (map.platter && map.platter[0].mode === 'tick' && /^17[67]:34$/.test(map.platter[0].key)) rev7 = true;
+  $('motorRow').style.display = rev7 ? 'none' : '';
   $('learnP').disabled = $('learnF').disabled = $('learnM').disabled = !names.length;
   say(names.length
-    ? 'Connected: ' + names.join(', ') + (map.platter ? '. Move the platter.' : '. Now tap Learn platter.')
+    ? 'Connected: ' + names.join(', ') + (rev7 ? '. Start the motor at 33 and scratch. No platter learning needed.' : map.platter ? '. Move the platter.' : '. Now tap Learn platter.')
     : 'MIDI is allowed, but no controller is showing. Check the cable and that the controller has power.');
 }
 $('connect').onclick = async () => {
@@ -167,7 +188,8 @@ $('learnP').onclick = () => {
   const found = learnTurns(forward, seen);
   $('report').textContent = `Clockwise: ${summary(forward)}.\nBackwards: ${summary(seen)}.\nOther messages: ${Object.entries(others).map(([k, n]) => `${k} came ${n} times`).slice(0, 4).join('; ') || 'none'}.`;
   if (!found) return say('I could not tell the two directions apart. The details below say what the platter sent.');
-  map.platter = found; delete map.motorRatio; map.motorOn = false; showMotor(); last = {}; angle = 0; save(); sendAngle(true); sendFader();
+  map.platter = found; deck = 0; delete map.motorRatio; map.motorOn = false; showMotor(); last = {}; angle = 0; save(); sendAngle(true); sendFader();
+  if (/^17[67]:34$/.test(found[0].key) && found[0].mode === 'tick') { rev7 = true; $('motorRow').style.display = 'none'; }
   say('Platter learned both ways. Give it a scratch, then learn the crossfader.');
 };
 // The motor turns at a known 33 1/3 rpm, so it tells us exactly how much record each message is worth while it runs.
@@ -215,8 +237,9 @@ $('learnF').onclick = () => {
   map.fader = { key: best[0], lo: Math.min(...v), hi: Math.max(...v) };
   save(); sendFader(); say('Crossfader learned. Cut away.');
 };
+const hex = d => [...d].map(x => x.toString(16).padStart(2, '0')).join(' ');
 $('copy').onclick = async () => {
-  try { await navigator.clipboard.writeText(log.join('\n')); say('Messages copied.'); }
+  try { await navigator.clipboard.writeText(log.map(hex).join('\n')); say('Messages copied.'); }
   catch (e) { say('Copy was blocked. Select the messages by hand instead.'); }
 };
 // ---- Sound. One turn of the record is 1.8 seconds, as at 33 rpm. The sample starts where the white line points up.
@@ -268,7 +291,7 @@ function sendAngle(jump) { if (node) node.port.postMessage({ pos: angle / (2 * M
 function sendFader() {
   if (!node) return;
   // Sharp scratch curve: open almost as soon as the fader leaves the closed side. Deck 1 is closed at the right, deck 2 at the left.
-  const deckOne = map.platter && (parseInt(map.platter[0].key) & 15) === 0;
+  const deckOne = deck ? deck === 176 : map.platter && (parseInt(map.platter[0].key) & 15) === 0;
   const away = (deckOne ? 1 - fader : fader), side = map.flip ? 1 - away : away;
   node.port.postMessage({ open: map.fader ? Math.min(1, Math.max(0, (side - .03) / .05)) : 1 });
 }
@@ -305,60 +328,6 @@ $('file').onchange = async () => {
     say('Using ' + file.name + '. ' + (node ? 'Scratch away.' : 'Now turn sound on.'));
   } catch (e) { say('That file could not be read as audio.'); }
 };
-// ---- High-resolution test. Sends two messages the Mixxx project documents for Serato-compatible controllers:
-// "Serato is here", repeated, and "report your controls". Nothing is stored; power-cycling the controller undoes it.
-const HERE = [0xf0, 0, 0x20, 0x7f, 0x50, 0, 0xf7], STATUS = [0xf0, 0, 0x20, 0x7f, 3, 1, 0xf7];
-const pause = ms => new Promise(r => setTimeout(r, ms));
-async function listen(ms) {
-  const kinds = {}; let n = 0;
-  probe = d => {
-    if (d[0] >= 0xf8) return;
-    const type = d[0] & 0xf0, key = d[0] === 0xf0 ? 'system message' : type === 0xe0 ? 'bend ' + d[0] : d[0] + ':' + d[1];
-    const v = type === 0xe0 ? d[1] | d[2] << 7 : d[0] === 0xf0 ? d.length : d[2];
-    const k = kinds[key] ||= { n: 0, lo: v, hi: v }; k.n++; n++; k.lo = Math.min(k.lo, v); k.hi = Math.max(k.hi, v);
-  };
-  await pause(ms); probe = null;
-  const text = Object.entries(kinds).sort((a, b) => b[1].n - a[1].n).slice(0, 5)
-    .map(([k, x]) => `${k}, ${Math.round(x.n / ms * 1000)} a second, values ${x.lo} to ${x.hi}`).join('; ') || 'nothing';
-  return { kinds, rate: n / ms * 1000, text };
-}
-let beat = null, trusted = null;
-const hiresLabel = t => $('hires').textContent = t;
-$('hires').onclick = async () => {
-  if (probe) return;
-  if (!access || !access.inputs.size) return say('Tap Connect first, with the controller plugged in. Then try this again.');
-  if (learning) return say('Finish the learning step first: tap Done, then try this again.');
-  if (beat) { clearInterval(beat); beat = null; $('hires').textContent = 'Try high-resolution mode'; return say('Signal stopped. Switch the controller off and on to be sure it is back to normal.'); }
-  try {
-    hiresLabel('Waiting for Chrome'); say('Chrome may ask for permission to control your MIDI device. Tap Allow.');
-    const full = await Promise.race([navigator.requestMIDIAccess({ sysex: true }), pause(20000).then(() => null)]);
-    if (!full) { hiresLabel('Try high-resolution mode'); return say('Chrome never gave permission. Tap the icon left of the web address, open Permissions, allow MIDI, then reload.'); }
-    const all = [...full.outputs.values()], label = o => [o.manufacturer, o.name].filter(Boolean).join(' ') || 'unnamed device';
-    let outs = all.filter(o => /ddj|rev.?7|pioneer|alphatheta/i.test(label(o)));
-    if (!outs.length) {
-      const names = all.map(label).join(', ');
-      hiresLabel('Try high-resolution mode');
-      if (!names) return say('Chrome can hear the controller but has no way to send to it, so nothing was sent.');
-      if (trusted !== names) { trusted = names; hiresLabel('Yes, that is my Rev 7'); return say('The only device I can send to is called: ' + names + '. If that is your Rev 7, tap the button again. Nothing has been sent yet.'); }
-      outs = all;
-    }
-    access.inputs.forEach(i => { i.onmidimessage = null; });
-    access = full; access.onstatechange = attach; attach();
-    $('hires').disabled = true;
-    hiresLabel('Listening, 1 of 2'); say('Keep the platter turning. Listening for 4 seconds before sending anything.');
-    const before = await listen(4000);
-    const signal = m => outs.forEach(o => o.send(m));
-    signal(HERE); signal(STATUS); beat = setInterval(() => signal(HERE), 500);
-    hiresLabel('Listening, 2 of 2'); say('Signal sent. Keep the platter turning.');
-    await pause(1500); const after = await listen(5000);
-    $('report').textContent = `Before: ${before.text}.\nAfter: ${after.text}.`;
-    const changed = after.rate > before.rate * 2.5 + 10 || Object.keys(after.kinds).some(k => after.kinds[k].n > 40 && !before.kinds[k]);
-    $('report').scrollIntoView({ block: 'center' });
-    if (changed) { hiresLabel('Stop high-resolution signal'); say('Something changed. Read out the Before and After lines.'); }
-    else { clearInterval(beat); beat = null; hiresLabel('Try high-resolution mode'); say('No change, so this signal is not enough for this controller. The details are below.'); }
-  } catch (e) { clearInterval(beat); beat = null; hiresLabel('Try high-resolution mode'); say('The test could not run: ' + e.message); }
-  $('hires').disabled = false;
-};
 $('cue').onclick = () => { angle = 0; history.length = 0; sendAngle(true); say('The sound now starts at this spot on the record.'); };
 const showFlip = () => { $('flip').textContent = map.flip ? 'Crossfader reversed' : 'Reverse crossfader'; $('flip').setAttribute('aria-pressed', !!map.flip); };
 $('flip').onclick = () => { map.flip = !map.flip; save(); showFlip(); sendFader(); };
@@ -387,8 +356,10 @@ function draw(now) {
   const ys = history.map(h => h[1]), lo = Math.min(...ys), hi = Math.max(...ys), span = Math.max(hi - lo, .1), mid = (hi + lo) / 2;
   history.forEach(([time, a], i) => t[i ? 'lineTo' : 'moveTo'](1000 - (now - time) / 4, 140 - (a - mid) / span * 240));
   t.stroke();
-  const text = log.slice(-60).join('\n');
-  if (text !== logSize) { logSize = text; $('log').textContent = text; $('log').scrollTop = 1e6; }
+  if (document.querySelector('details').open) {
+    const text = log.slice(-60).map(hex).join('\n');
+    if (text !== logSize) { logSize = text; $('log').textContent = text; $('log').scrollTop = 1e6; }
+  }
   requestAnimationFrame(draw);
 }
 requestAnimationFrame(draw);
